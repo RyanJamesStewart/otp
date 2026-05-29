@@ -22,9 +22,9 @@
 -module(sys_SUITE).
 -export([all/0, suite/0,groups/0,init_per_suite/1, end_per_suite/1,
 	 init_per_group/2,end_per_group/2,log/1,log_to_file/1,
-	 stats/1,trace/1,suspend/1,multi_suspend/1,
+	 stats/1,trace/1,suspend/1,multi_suspend/1,multi_suspend_timeout/1,
 	 install/1,special_process/1]).
--export([handle_call/3,terminate/2,init/1]).
+-export([handle_call/3,handle_cast/2,terminate/2,init/1]).
 -include_lib("common_test/include/ct.hrl").
 
 -define(server,sys_SUITE_server).
@@ -35,8 +35,9 @@
 
 suite() -> [{ct_hooks,[ts_install_cth]}].
 
-all() -> 
+all() ->
     [log, log_to_file, stats, trace, suspend, multi_suspend,
+     multi_suspend_timeout,
      install, special_process].
 
 groups() -> 
@@ -147,6 +148,40 @@ multi_suspend(Config) when is_list(Config) ->
     sys:resume(S1),
     gen_server:call(S1,stop,1000),
     gen_server:call(S2,stop,1000),
+    ok.
+
+%% Cover the {error, timeout} Result clause of sys:multi_suspend/2:
+%% a name that is registered and alive but does not respond to the
+%% suspend system message within Timeout must be reported as
+%% {Name, {error, timeout}}. The existing multi_suspend/1 case
+%% exercises only ok / noproc / empty; this case adds the fourth
+%% documented shape.
+multi_suspend_timeout(Config) when is_list(Config) ->
+    S_prompt = sys_SUITE_server1,
+    S_slow   = sys_SUITE_server2,
+    {ok,_} = gen_server:start_link({local,S_prompt},?MODULE,[],[]),
+    {ok,_} = gen_server:start_link({local,S_slow},?MODULE,[],[]),
+    %% Park the slow server in a 2-second blocking handle_cast so its
+    %% mailbox is not drained for the duration. Any sys system message
+    %% sent in this window will sit unhandled past the multi_suspend
+    %% Timeout below.
+    ok = gen_server:cast(S_slow, {sleep, 2000}),
+    timer:sleep(50),
+    Timeout = 300,
+    [{S_prompt, ok},
+     {S_slow,   {error, timeout}},
+     {no_such_process, {error, noproc}}] =
+        sys:multi_suspend([S_prompt, S_slow, no_such_process], Timeout),
+    %% S_prompt was actually suspended -- resume it before stop.
+    sys:resume(S_prompt),
+    %% Allow S_slow to drain its block; under the documented contract
+    %% the slow process is "ignored" (not suspended within the
+    %% window), so the late-arriving suspend will eventually be
+    %% processed. Resume to bring it back to running before stop.
+    timer:sleep(2200),
+    sys:resume(S_slow),
+    gen_server:call(S_prompt,stop,1000),
+    gen_server:call(S_slow,stop,1000),
     ok.
 
 install(Config) when is_list(Config) ->
@@ -300,6 +335,13 @@ handle_call({req,Arg},_From,State) ->
     {reply,{ok,-Arg},NewState};
 handle_call(stop,_From,State) ->
     {stop,normal,ok,State}.
+
+%% Block the server in handle_cast for SleepMs ms. Used by
+%% multi_suspend_timeout/1 to keep the slow server from draining its
+%% mailbox while the multi_suspend Timeout elapses.
+handle_cast({sleep, SleepMs}, State) ->
+    timer:sleep(SleepMs),
+    {noreply, State}.
 
 terminate(_Reason, _State) ->
     ok.

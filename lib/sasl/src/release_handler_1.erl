@@ -26,6 +26,7 @@
 -export([eval_script/1, eval_script/5,
 	 check_script/2, check_old_processes/2]).
 -export([get_current_vsn/1, get_supervised_procs/0]). %% exported because used in a test case
+-export([suspend/3]).                                  %% exported because used in a test case
 
 -record(eval_state, {bins = [], stopped = [], suspended = [], apps = [],
 		     libdirs, unpurged = [], vsns = [], newlibs = [],

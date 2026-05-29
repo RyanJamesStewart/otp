@@ -92,6 +92,7 @@ groups() ->
 %% Testcases that are to be run with and without an absolute root dir
 root_dir_cases() ->
     [supervisor_which_children_timeout,
+     release_handler_1_suspend_safety_net,
      release_handler_which_releases,
      otp_2760,
      otp_5761,
@@ -898,6 +899,84 @@ supervisor_which_children_timeout(Conf) ->
 
 supervisor_which_children_timeout(cleanup, _Conf) ->
     stop_node(node_name(supervisor_which_children_timeout)).
+
+%%-----------------------------------------------------------------
+%% release_handler_1:suspend/3 safety-net test
+%%
+%% release_handler_1:suspend/3 (release_handler_1.erl:485-500)
+%% drives sys:multi_suspend/2 (the new API introduced by the parent
+%% PR) and then filtermap's the results, invoking `catch
+%% sys:resume(Pid)` for any Pid that did not report `ok`. The resume
+%% is a defensive heuristic: a slow process may eventually process
+%% the queued suspend system-msg AFTER the multi_suspend Timeout has
+%% fired; without the safety-net resume, that process would stay
+%% permanently suspended after the upgrade completes.
+%%
+%% This test drives release_handler_1:suspend/3 directly with TWO
+%% gen_server workers (one prompt, one slow) and asserts (a) on the
+%% function's RETURN value -- the success list must contain ONLY the
+%% prompt pid: prompt traverses the ok-branch (returns {true, Pid}),
+%% slow traverses the error-branch (returns false after queueing the
+%% safety-net resume) -- and (b) on each worker's observable
+%% post-state after slow has drained its block: prompt is `running`
+%% (we explicitly resume it because it was actually suspended), slow
+%% is `running` (the safety-net's queued resume brought it back from
+%% suspended). The two-worker shape exercises BOTH filtermap branches
+%% so a refactor that mangles either branch (incl. one that drops
+%% all successes -- the empty-success-list shape) is caught. Same
+%% direct-call + observable-post-state shape as
+%% supervisor_which_children_timeout/1 above; no tracing, no mocking.
+release_handler_1_suspend_safety_net(_Conf) ->
+    %% Slow worker: parked in a 2-second blocking handle_cast so its
+    %% gen_server framework cannot process system messages within the
+    %% multi_suspend Timeout below.
+    {ok, SlowPid}   = gen_server:start_link(?MODULE, [], []),
+    %% Prompt worker: idle, suspends instantly on the sys system-msg.
+    {ok, PromptPid} = gen_server:start_link(?MODULE, [], []),
+    ok = gen_server:cast(SlowPid, {block, 2000}),
+    timer:sleep(50),
+    %% Drive the REAL release_handler_1:suspend/3 with a synthesized
+    %% Procs list. suspend/3 filters by Mod membership in Mods, so
+    %% Mods must contain the Mod argument.
+    Mod    = ?MODULE,
+    Procs  = [{some_sup, slow,   SlowPid,   [Mod]},
+              {some_sup, prompt, PromptPid, [Mod]}],
+    %% Two-worker oracle: the success list returned by suspend/3 must
+    %% contain ONLY the prompt pid. Prompt traverses the ok-branch
+    %% (filtermap returns {true, PromptPid}); slow traverses the
+    %% error-branch (filtermap returns false after queueing the
+    %% safety-net resume). This catches any refactor that mangles
+    %% either branch: empty list (both branches return false), a
+    %% bogus atom in the list (error-branch returns {true, atom}),
+    %% the slow pid in the list (error-branch misclassifies as ok),
+    %% or any other return shape.
+    [PromptPid] = release_handler_1:suspend(Mod, Procs, 300),
+    %% Wait for slow to finish blocking + drain its mailbox. The
+    %% queued suspend system-msg is processed first (proc becomes
+    %% suspended), then the safety-net's queued resume (proc returns
+    %% to running). FIFO mailbox semantics keep this ordering.
+    timer:sleep(2200),
+    {status, SlowPid, _, [_SPDict, SlowSysState | _]} =
+        sys:get_status(SlowPid, 1000),
+    %% The `running` post-call assertion mirrors
+    %% supervisor_which_children_timeout/1 above (this same suite)
+    %% in asserting an OTP-internal-convention post-state, not a
+    %% canon-mandated minimum contract. The safety-net's affirmative
+    %% `catch sys:resume(Pid)` branch in release_handler_1:suspend/3
+    %% is the code's revealed intent -- timed-out processes return
+    %% to running, not stay suspended.
+    running = SlowSysState,
+    %% Prompt was ACTUALLY suspended by suspend/3 (it sat in the
+    %% ok-branch which does NOT call sys:resume). Resume it
+    %% explicitly so gen_server:stop can deliver its stop msg.
+    sys:resume(PromptPid),
+    {status, PromptPid, _, [_PPDict, PromptSysState | _]} =
+        sys:get_status(PromptPid, 1000),
+    running = PromptSysState,
+    %% Cleanup.
+    gen_server:stop(SlowPid),
+    gen_server:stop(PromptPid),
+    ok.
 
 
 %% Test that check_install_release will fail for illegal relup
@@ -3303,3 +3382,28 @@ copy_r(Src, Dst) ->
             {ok,_NumBytesCopied} = file:copy(Src, Dst),
             ok = file:write_file_info(Dst, S)
     end.
+
+%% Minimal gen_server callbacks used by
+%% release_handler_1_suspend_safety_net/1. The suite module doubles
+%% as its own worker, mirroring the sys_SUITE.erl precedent (the
+%% suite is both a CT module and a gen_server callback module).
+init([]) ->
+    {ok, idle}.
+
+handle_call(_Req, _From, State) ->
+    {reply, ok, State}.
+
+handle_cast({block, MS}, State) ->
+    timer:sleep(MS),
+    {noreply, State};
+handle_cast(_, State) ->
+    {noreply, State}.
+
+handle_info(_, State) ->
+    {noreply, State}.
+
+terminate(_, _) ->
+    ok.
+
+code_change(_, S, _) ->
+    {ok, S}.
